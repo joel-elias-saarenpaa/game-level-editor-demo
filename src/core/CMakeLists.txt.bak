@@ -1,0 +1,23 @@
+set(HEADERS
+  include/core/core.hpp
+  include/core/data_structures.hpp
+  include/core/debug.hpp
+  include/core/definitions.hpp
+  include/core/files.hpp
+  include/core/memory.hpp
+  include/core/time.hpp
+)
+set(SOURCES
+  src/data_structures.cpp
+  src/debug.cpp
+  src/files.cpp
+  src/memory.cpp
+  src/time.cpp
+  src/stb.cpp
+)
+add_library(core STATIC ${SOURCES} ${HEADERS})
+target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(core PRIVATE ${Stb_INCLUDE_DIR})
+
+target_link_libraries(core PRIVATE
+)

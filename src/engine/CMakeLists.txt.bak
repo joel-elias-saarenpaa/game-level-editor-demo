@@ -1,0 +1,24 @@
+add_subdirectory(core)
+add_subdirectory(nodes)
+add_subdirectory(physics)
+add_subdirectory(renderer)
+add_subdirectory(scenes)
+
+set(ENGINE_MODULES core nodes physics renderer scenes)
+
+if(DEVELOPMENT_MODE)
+  add_library(engine SHARED src/engine.cpp)
+
+  # 1. Propagate include dirs / defs up through engine to consumers.
+  target_link_libraries(engine PUBLIC ${ENGINE_MODULES})
+
+  # 2. Pull every object from the static libs into engine.dll.
+  target_link_libraries(engine PRIVATE
+    "$<LINK_LIBRARY:WHOLE_ARCHIVE,${ENGINE_MODULES}>")
+
+else()
+  add_library(engine INTERFACE)
+  target_link_libraries(engine INTERFACE ${ENGINE_MODULES})
+endif()
+
+

@@ -1,0 +1,18 @@
+set(HEADERS
+  include/physics/physics.hpp
+)
+
+set(SOURCES
+  src/physics.cpp
+)
+
+add_library(physics STATIC ${SOURCES} ${HEADERS})
+
+target_include_directories(physics PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+target_link_libraries(physics PUBLIC
+  core
+  renderer
+  Jolt::Jolt
+  glm::glm
+)

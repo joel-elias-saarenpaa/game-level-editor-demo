@@ -1,0 +1,52 @@
+#pragma once
+
+#include <cstddef>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <unordered_set>
+
+namespace asset_registry {
+
+/// Configuration for a single generation run.
+struct generator_options {
+  std::filesystem::path input_dir;            // required
+  std::filesystem::path header_out_dir = "."; // where .hpp lands
+  std::filesystem::path source_out_dir = "."; // where .cpp lands
+
+  std::string header_filename = "asset_registry.hpp";
+  std::string source_filename = "asset_registry.cpp";
+
+  /// If empty, defaults to "<header-stem>/<header-filename>".
+  std::string include_path;
+
+  /// Extensions to pick up, including the leading dot (e.g. ".spv").
+  std::unordered_set<std::string> valid_extensions = {
+      ".spv", ".png", ".gltf", ".scene", ".asset", ".prefab", ".node",
+  };
+
+  bool verbose = false;
+
+  /// Optional sink for log lines. When null and verbose is true,
+  /// messages are written to std::cout.
+  std::function<void(const std::string&)> log_callback;
+};
+
+/// Outcome of a generation run.
+struct generation_result {
+  bool        success = false;
+  std::string error_message;
+
+  std::size_t total_assets = 0;
+  std::size_t type_count   = 0;
+
+  std::filesystem::path header_path;
+  std::filesystem::path source_path;
+};
+
+/// Generate `asset_registry.{hpp,cpp}` from the files under
+/// `options.input_dir`. Returns a result struct; never throws for
+/// ordinary I/O failures.
+generation_result generate(const generator_options& options);
+
+} // namespace asset_registry

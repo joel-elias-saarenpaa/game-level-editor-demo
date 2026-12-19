@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.30)
+project(cli11 LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 11)
+add_library(cli11 INTERFACE include/cli11/CLI11.hpp)
+target_include_directories(cli11 INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)

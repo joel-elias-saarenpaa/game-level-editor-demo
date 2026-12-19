@@ -1,0 +1,23 @@
+BasedOnStyle: LLVM
+# IndentWidth: 2
+# TabWidth: 2
+# UseTab: Never
+# ContinuationIndentWidth: 2
+AllowShortFunctionsOnASingleLine: None
+PointerAlignment: Left
+AlignConsecutiveDeclarations:
+  Enabled: true
+  AcrossEmptyLines: false
+  AcrossComments: false
+AlignConsecutiveAssignments:
+  Enabled: true
+  AcrossEmptyLines: false
+  AcrossComments: false
+
+ColumnLimit: 80 # set to your preference
+
+AlignAfterOpenBracket: Align # parameters align to the '('
+BinPackParameters: "OnePerLine"
+AllowAllParametersOfDeclarationOnNextLine: false # first param stays on same line as function name
+
+ReflowComments: "Never"

@@ -1,0 +1,735 @@
+#include "asset_registry/asset_registry.hpp"
+#include "core/memory.hpp"
+#include "game/game.hpp"
+#include "renderer/camera.hpp"
+#include "renderer/cube.hpp"
+#include "renderer/mesh.hpp"
+#include "renderer/projection.hpp"
+#include "renderer/render_debug.hpp"
+
+#include <fastgltf/core.hpp>
+#include <fastgltf/glm_element_traits.hpp>
+#include <fastgltf/tools.hpp>
+#include <fastgltf/types.hpp>
+
+#include <glm/ext/matrix_transform.hpp>
+#include <glm/geometric.hpp>
+#include <glm/gtc/constants.hpp>
+#include <glm/gtc/quaternion.hpp>
+
+#include <simdjson.h>
+
+#include <stb_image.h>
+
+namespace fs = std::filesystem;
+namespace fg = fastgltf;
+
+static RendererVkView*
+upload_gltf_image(RenderResources*             r,
+                  const fastgltf::Asset&       asset,
+                  const fastgltf::Image&       image,
+                  const std::filesystem::path& gltf_dir) {
+  int      width = 0, height = 0, channels = 0;
+  stbi_uc* pixels = nullptr;
+
+  std::visit(
+      fastgltf::visitor{
+          [](auto&) { /* std::monostate / unsupported */ },
+
+          // Embedded as a bufferView (binary glTF / .glb, or embedded PNG/JPG
+          // chunk)
+          [&](const fastgltf::sources::BufferView& view) {
+            auto& bufferView = asset.bufferViews[view.bufferViewIndex];
+            auto& buffer     = asset.buffers[bufferView.bufferIndex];
+            auto& bytes = std::get<fastgltf::sources::Array>(buffer.data).bytes;
+
+            pixels = stbi_load_from_memory(
+                reinterpret_cast<const stbi_uc*>(bytes.data() +
+                                                 bufferView.byteOffset),
+                static_cast<int>(bufferView.byteLength), &width, &height,
+                &channels, STBI_rgb_alpha);
+          },
+
+          // Embedded as base64 data URI or a raw byte array
+          [&](const fastgltf::sources::Array& arr) {
+            pixels = stbi_load_from_memory(
+                reinterpret_cast<const stbi_uc*>(arr.bytes.data()),
+                static_cast<int>(arr.bytes.size()), &width, &height, &channels,
+                STBI_rgb_alpha);
+          },
+
+          // External file referenced by relative URI
+          [&](const fastgltf::sources::URI& uri) {
+            ASSERT(uri.uri.isLocalPath(), "Only local file URIs supported");
+            std::filesystem::path path = gltf_dir / uri.uri.fspath();
+            pixels = stbi_load(path.string().c_str(), &width, &height,
+                               &channels, STBI_rgb_alpha);
+          },
+      },
+      image.data);
+
+  ASSERT(pixels, "Failed to decode glTF image");
+
+  if (pixels) {
+    VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+
+    RendererVkImageInfo info = {
+        .data   = pixels,
+        .size   = (size_t)(width * height * 4),
+        .width  = (uint32_t)width,
+        .height = (uint32_t)height,
+        .format = format,
+    };
+
+    // RendererVkImage out;
+    RendererVkImage* image_out = &r->images[r->num_images++];
+    vk_create_image(&info, image_out);
+
+    RendererVkView*    view_out  = &r->views[r->num_views++];
+    RendererVkViewInfo view_info = {
+        .img    = image_out,
+        .format = format,
+    };
+    vk_create_view(&view_info, view_out);
+
+    stbi_image_free(pixels);
+
+    return view_out;
+  }
+  return NULL;
+}
+
+void load_gltf_file(MemoryArena*     mem_arena,
+                    RenderResources* resources,
+                    const char*      path,
+                    bool             create_static_colliders,
+                    Scene*           out_scene) {
+  out_scene->objects     = NULL;
+  out_scene->num_objects = 0;
+
+  // Load gltf asset
+  fg::Parser parser;
+
+  auto data = fg::GltfDataBuffer::FromPath(path);
+  if (data.error() != fg::Error::None)
+    LOG_ERR("could not read file: %s", path);
+
+  auto options = fg::Options::DontRequireValidAssetMember |
+                 fg::Options::LoadExternalBuffers |
+                 fg::Options::DecomposeNodeMatrices;
+
+  fg::Expected<fg::Asset> result =
+      parser.loadGltfJson(data.get(), fs::path(path).parent_path(), options);
+  if (result.error() != fg::Error::None)
+    LOG_ERR("load failed: %s\n", fg::getErrorMessage(result.error()).data());
+
+  fg::Asset asset = std::move(result.get());
+
+  // Allocate scene memory
+  uint32_t num_scene_objects = asset.nodes.size();
+  out_scene->num_objects     = num_scene_objects;
+  out_scene->objects =
+      mem_arena_alloc_array(mem_arena, SceneObject, num_scene_objects);
+
+  // Allocate buffer array for all gltf meshes
+  std::vector<uint32_t> gltf_mesh_to_gpu_index(asset.meshes.size());
+  std::unordered_map<uint32_t, std::vector<DrawPrimitive>>
+      mesh_draw_primitive_indices;
+
+  // Load texture images
+  std::unordered_map<uint32_t, uint32_t> bindless_view_map(asset.images.size());
+  for (size_t i = 0; i < asset.images.size(); ++i) {
+    const auto&     image = asset.images[i];
+    RendererVkView* view  = upload_gltf_image(resources, asset, image,
+                                              fs::path(path).parent_path());
+    ASSERT(view, "VIEW IS NULL");
+    if (view) {
+      bindless_view_map[i] = view->bindless_index;
+    }
+  }
+
+  // Load materials
+  uint32_t              materials_offset = resources->num_materials;
+  std::vector<Material> gpu_materials(asset.materials.size());
+  for (size_t material_idx = 0; material_idx < asset.materials.size();
+       ++material_idx) {
+    const auto& m   = asset.materials[material_idx];
+    const auto& pbr = m.pbrData;
+    Material&   gm  = gpu_materials[material_idx];
+
+    gm.tint = glm::vec3(pbr.baseColorFactor[0], pbr.baseColorFactor[1],
+                        pbr.baseColorFactor[2]);
+
+    if (pbr.baseColorTexture.has_value()) {
+      uint32_t tex_idx   = (uint32_t)pbr.baseColorTexture.value().textureIndex;
+      auto     image_idx = asset.textures[tex_idx].imageIndex;
+      if (image_idx.has_value()) {
+        uint32_t bindless_index =
+            bindless_view_map[(uint32_t)image_idx.value()];
+
+        LOG_INF("bindless_index: %i", bindless_index);
+        gm.albedo_idx = bindless_index;
+      } else {
+        LOG_INF("bindless_index is default");
+        gm.albedo_idx = vk_get_default_view_index();
+      }
+    } else {
+      LOG_INF("bindless_index is default");
+      gm.albedo_idx = vk_get_default_view_index();
+    }
+  }
+
+  for (uint32_t i = 0; i < gpu_materials.size(); i++) {
+    ASSERT(materials_offset + 1 < MAX_MATERIALS, "MATERIAL BUFFER OVERFLOW");
+
+    uint32_t material_idx              = resources->num_materials++;
+    resources->materials[material_idx] = gpu_materials[i];
+  }
+
+  // Load data from gltf to scene and renderer resources
+  std::vector<std::vector<MeshVertex>> cpu_mesh_vertices;
+  std::vector<std::vector<uint32_t>>   cpu_mesh_indices;
+  cpu_mesh_vertices.resize(asset.meshes.size());
+  cpu_mesh_indices.resize(asset.meshes.size());
+  for (size_t mesh_idx = 0; mesh_idx < asset.meshes.size(); ++mesh_idx) {
+    const auto& mesh = asset.meshes[mesh_idx];
+
+    std::vector<MeshVertex>    vertices;
+    std::vector<uint32_t>      indices;
+    std::vector<DrawPrimitive> primitives;
+    primitives.reserve(mesh.primitives.size());
+
+    for (const auto& prim : mesh.primitives) {
+      if (prim.type != fg::PrimitiveType::Triangles)
+        continue;
+
+      auto* posAttr  = prim.findAttribute("POSITION");
+      auto* normAttr = prim.findAttribute("NORMAL");
+      auto* uvAttr   = prim.findAttribute("TEXCOORD_0");
+      if (posAttr == prim.attributes.end())
+        continue;
+
+      fg::Accessor& posAcc     = asset.accessors[posAttr->accessorIndex];
+      size_t        baseVertex = vertices.size();
+      vertices.resize(baseVertex + posAcc.count);
+
+      // 1. Positions
+      fg::iterateAccessorWithIndex<glm::vec3>(
+          asset, posAcc, [&](glm::vec3 pos, size_t idx) {
+            vertices[baseVertex + idx].pos = pos;
+          });
+
+      // 2. Normals
+      if (normAttr != prim.attributes.end()) {
+        fg::Accessor& normAcc = asset.accessors[normAttr->accessorIndex];
+        fg::iterateAccessorWithIndex<glm::vec3>(
+            asset, normAcc, [&](glm::vec3 n, size_t idx) {
+              vertices[baseVertex + idx].normal =
+                  glm::normalize(n); // Ensure normalized inputs
+            });
+      }
+
+      // 3. UVs
+      if (uvAttr != prim.attributes.end()) {
+        fg::Accessor& uvAcc = asset.accessors[uvAttr->accessorIndex];
+        fg::iterateAccessorWithIndex<glm::vec2>(
+            asset, uvAcc, [&](glm::vec2 uv, size_t idx) {
+              vertices[baseVertex + idx].uv = uv;
+            });
+      }
+
+      // 4. Indices
+      size_t baseIndex      = indices.size();
+      size_t primIndexCount = 0;
+      if (prim.indicesAccessor.has_value()) {
+        fg::Accessor& idxAcc = asset.accessors[prim.indicesAccessor.value()];
+        primIndexCount       = idxAcc.count;
+        indices.resize(baseIndex + idxAcc.count);
+
+        fg::iterateAccessorWithIndex<uint32_t>(
+            asset, idxAcc, [&](uint32_t idx, size_t k) {
+              // indices[baseIndex + k] =
+              // (uint32_t)baseVertex + idx;
+              indices[baseIndex + k] = idx; // no baseVertex here, vertex_offset
+                                            // handles it in the shader
+            });
+      }
+
+      // 5. Primitives
+      DrawPrimitive draw_prim;
+      draw_prim.vertex_offset = (uint32_t)baseVertex;
+      draw_prim.vertex_count  = (uint32_t)posAcc.count;
+      draw_prim.index_offset  = (uint32_t)baseIndex;
+      draw_prim.index_count   = (uint32_t)primIndexCount;
+
+      if (prim.materialIndex.has_value()) {
+        uint32_t primitive_material_idx = (int)prim.materialIndex.value();
+        uint32_t material_resource_idx =
+            materials_offset + primitive_material_idx;
+        draw_prim.material_idx = material_resource_idx;
+        // LOG_INF("material_resource_idx: %u", material_resource_idx);
+      } else {
+        draw_prim.material_idx = 0;
+      }
+
+      // LOG_INF("vertex_offset %u", draw_prim.vertex_offset);
+      // LOG_INF("vertex_count %u", draw_prim.vertex_count);
+      // LOG_INF("index_offset %u", draw_prim.index_offset);
+      // LOG_INF("index_count %u", draw_prim.index_count);
+      // LOG_INF("material_idx %u", draw_prim.material_idx);
+
+      primitives.push_back(draw_prim);
+    }
+
+    // Save CPU copies before uploading to GPU
+    cpu_mesh_vertices[mesh_idx] = vertices;
+    cpu_mesh_indices[mesh_idx]  = indices;
+
+    // Upload mesh to GPU ONCE
+    uint32_t gpu_mesh_idx = resources->num_meshes++;
+    Mesh*    gpu_mesh     = &resources->meshes[gpu_mesh_idx];
+
+    RendererVkBufferInfo vert_info = {
+        .data = vertices.data(),
+        .size = sizeof(MeshVertex) * vertices.size(),
+        .type = ENGINE_VK_BUFFER_STATIC,
+    };
+    vk_create_buffer(&vert_info, &gpu_mesh->vertices);
+
+    RendererVkBufferInfo idx_info = {
+        .data = indices.data(),
+        .size = sizeof(uint32_t) * indices.size(),
+        .type = ENGINE_VK_BUFFER_STATIC,
+    };
+    vk_create_buffer(&idx_info, &gpu_mesh->indices);
+    gpu_mesh->num_indices = (uint32_t)indices.size();
+
+    gltf_mesh_to_gpu_index[mesh_idx]      = gpu_mesh_idx;
+    mesh_draw_primitive_indices[mesh_idx] = primitives;
+  }
+
+  uint32_t node_idx = 0;
+  for (size_t i = 0; i < asset.scenes.size(); i++) {
+    fg::iterateSceneNodes(
+        asset, i, fg::math::fmat4x4(1.0f),
+        [&](fg::Node& node, const fg::math::fmat4x4& world_matrix) {
+          LOG_INF("loading node: %s", node.name.c_str());
+
+          SceneObject* o = &out_scene->objects[node_idx++];
+
+          if (node.meshIndex.has_value()) {
+            glm::mat4x4 glm_world_matrix;
+            std::memcpy(&glm_world_matrix, &world_matrix, sizeof(glm::mat4x4));
+
+            uint32_t mesh_idx = node.meshIndex.value();
+            o->mesh_index     = gltf_mesh_to_gpu_index[mesh_idx];
+
+            const std::vector<DrawPrimitive>& primitives_list =
+                mesh_draw_primitive_indices[mesh_idx];
+            uint32_t num_draw_prims = primitives_list.size();
+            o->num_primitives       = num_draw_prims;
+
+            if (num_draw_prims > 0) {
+              o->primitives = mem_arena_alloc_array(mem_arena, DrawPrimitive,
+                                                    num_draw_prims);
+              std::memcpy(o->primitives,
+                          mesh_draw_primitive_indices[mesh_idx].data(),
+                          sizeof(DrawPrimitive) * num_draw_prims);
+
+              if (create_static_colliders) {
+                // Build Jolt Physics Static Mesh Collider
+                const auto& src_vertices = cpu_mesh_vertices[mesh_idx];
+                const auto& src_indices  = cpu_mesh_indices[mesh_idx];
+
+                JPH::VertexList jolt_vertices;
+                jolt_vertices.reserve(src_vertices.size());
+                JPH::IndexedTriangleList jolt_triangles;
+                jolt_vertices.reserve(src_vertices.size() / 2);
+
+                for (const auto& prim : primitives_list) {
+                  size_t current_vertex_base = jolt_vertices.size();
+
+                  // Transform local vertex positions into world space using the node matrix
+                  for (uint32_t vi = 0; vi < prim.vertex_count; ++vi) {
+                    uint32_t         global_v_idx = prim.vertex_offset + vi;
+                    const glm::vec3& pos = src_vertices[global_v_idx].pos;
+                    jolt_vertices.push_back(JPH::Float3(pos.x, pos.y, pos.z));
+                  }
+
+                  // Build triangles offsetting by the newly added batch base
+                  for (uint32_t ii = 0; ii < prim.index_count; ii += 3) {
+                    uint32_t i0 = src_indices[prim.index_offset + ii + 0] +
+                                  current_vertex_base;
+                    uint32_t i1 = src_indices[prim.index_offset + ii + 1] +
+                                  current_vertex_base;
+                    uint32_t i2 = src_indices[prim.index_offset + ii + 2] +
+                                  current_vertex_base;
+
+                    jolt_triangles.push_back(JPH::IndexedTriangle(i0, i1, i2));
+                  }
+                }
+
+                create_static_shape(&o->physics_body, &jolt_vertices,
+                                    &jolt_triangles, glm_world_matrix);
+              }
+            }
+
+            // LOG_INF("num_draw_prims %i", num_draw_prims);
+          } else {
+            o->num_primitives = 0;
+            o->primitives     = nullptr;
+          }
+        });
+  }
+}
+
+void game_init(MemoryArenas arenas, Game* game) {
+  Renderer*        renderer  = game->renderer;
+  RenderResources* resources = &renderer->resources;
+  Camera*          camera    = &renderer->camera;
+
+  camera->orbit = {
+      .position  = {0, 0, 0},
+      .target    = {0, 0, 0},
+      .distance  = 3.0f,
+      .yaw       = 0,
+      .pitch     = 0,
+      .min_pitch = -1.5f,
+      .max_pitch = 1.5f,
+  };
+
+  camera->fly = {
+      .position  = {0.0f, 2.0f, 20.0f},
+      .front     = {0.0f, 0.0f, -1.0f},
+      .up        = {0.0f, 1.0f, 0.0f},
+      .right     = {1.0f, 0.0f, 0.0f},
+      .world_up  = {0.0f, 1.0f, 0.0f},
+      .yaw       = -1.5707963f, // -90 deg (facing -Z)
+      .pitch     = 0.0f,
+      .min_pitch = -1.50f,
+      .max_pitch = 1.50f,
+  };
+
+  game->player.external_velocity = {0, 0, 0};
+  game->player.rotation          = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+  create_character(&game->player.character, {0, 1, 0},
+                   glm::quat(1.0f, 0, 0, 0));
+
+  load_gltf_file(arenas.global, resources,
+                 asset_gltf_registry
+                     [ASSET_PROTOTYPE_CHARACTER_LOW_POLY_MODELING_TEST_2_GLTF]
+                         .path,
+                 false, &game->player.scene);
+
+  load_gltf_file(arenas.global, resources,
+                 asset_gltf_registry[ASSET_TEST_ENVIRONMENTS_00_GLTF].path,
+                 true, &game->scene_00);
+
+  load_gltf_file(
+      arenas.global, resources,
+      asset_gltf_registry[ASSET_LOW_POLY_SHIELD_LOW_POLY_HYLIAN_SHIELD_GLTF]
+          .path,
+      true, &game->low_poly_shield);
+}
+
+void game_shut(MemoryArenas arenas, Game* game) {
+  for (uint32_t i = 0; i < game->scene_00.num_objects; i++) {
+    destroy_body(&game->scene_00.objects[i].physics_body);
+  }
+
+  destroy_character(&game->player.character);
+}
+
+void update_fly_camera(Camera* camera, UserInput* input, float dt) {
+  // 1. Process Look (Orientation)
+  const float look_input_magnitude = glm::length(input->look);
+  if (look_input_magnitude > FLT_EPSILON) {
+    const float camera_look_sensitivity = 0.5f;
+
+    const float camera_yaw_delta = input->look.x * camera_look_sensitivity * dt;
+    const float camera_pitch_delta =
+        input->look.y * camera_look_sensitivity * dt;
+
+    camera->fly.yaw += camera_yaw_delta;
+    camera->fly.pitch =
+        glm::clamp(camera->fly.pitch + camera_pitch_delta,
+                   camera->fly.min_pitch, camera->fly.max_pitch);
+  }
+
+  // 2. Process Movement (Position)
+  const float move_input_magnitude = glm::length(input->move);
+  if (move_input_magnitude > FLT_EPSILON || input->camera_up ||
+      input->camera_down) {
+    // Derive forward and right vectors directly from current orientation
+    float cp = std::cos(camera->fly.pitch);
+    float sp = std::sin(camera->fly.pitch);
+    float cy = std::cos(camera->fly.yaw);
+    float sy = std::sin(camera->fly.yaw);
+
+    glm::vec3 fwd   = glm::normalize(glm::vec3{cy * cp, sp, sy * cp});
+    glm::vec3 right = glm::normalize(glm::cross(fwd, camera->fly.world_up));
+
+    // Horizontal plane movement (forward/strafe)
+    glm::vec3 move_dir = (fwd * input->move.y) + (right * input->move.x);
+
+    // Vertical movement (fly up when jump is held)
+    if (input->camera_down)
+      move_dir -= camera->fly.world_up;
+    if (input->camera_up)
+      move_dir += camera->fly.world_up;
+
+    if (glm::length(move_dir) > FLT_EPSILON) {
+      move_dir          = glm::normalize(move_dir);
+      const float speed = input->camera_fast ? 50.0f : 10.0f;
+      camera->fly.position += move_dir * speed * dt;
+    }
+  }
+}
+
+void game_update(MemoryArenas arenas, Game* game, float dt) {
+  Renderer*       renderer   = game->renderer;
+  Camera*         camera     = &renderer->camera;
+  UserInput*      input      = game->user_input;
+  const glm::vec2 look_input = input->look;
+
+  const uint32_t render_w = (uint32_t)renderer->last_sc_extent.width;
+  const uint32_t render_h = (uint32_t)renderer->last_sc_extent.height;
+
+  if (render_w <= 0 || render_h <= 0)
+    return;
+
+  camera->orbit.distance += input->zoom;
+
+  const float look_input_magnitude = glm::length(look_input);
+  if (look_input_magnitude > FLT_EPSILON) {
+    const float invert = -1.0f;
+
+    const float mouse_look_sensitivity = 1.0f;
+    const float gamepad_axis_look_sensitivity =
+        glm::pi<float>() * 2.0f; // Radians per second
+
+    const float camera_look_sensitivity = input->is_mouse_input
+                                              ? mouse_look_sensitivity
+                                              : gamepad_axis_look_sensitivity;
+
+    const float camera_yaw_delta =
+        look_input.x * camera_look_sensitivity * dt * invert;
+    const float camera_pitch_delta =
+        look_input.y * camera_look_sensitivity * dt * invert;
+
+    camera->orbit.yaw += camera_yaw_delta;
+    camera->orbit.pitch =
+        glm::clamp(camera->orbit.pitch + camera_pitch_delta,
+                   camera->orbit.min_pitch, camera->orbit.max_pitch);
+  }
+
+  // update_fly_camera(camera, input, dt);
+  // ViewProjectionInfo view_info  = fly_camera_to_view_info(camera);
+  glm::mat4x4 cam_view_m = get_view_m(&camera->view_info);
+
+  PerspectiveProjectionInfo perspective_info = {
+      .width     = static_cast<float>(render_w),
+      .height    = static_cast<float>(render_h),
+      .clip_near = 0.01f,
+      .clip_far  = 1000.0f,
+      .fovy_deg  = 60.0f,
+  };
+  glm::mat4x4 cam_proj_m      = get_persp_proj_m(&perspective_info);
+  glm::mat4   cam_view_proj_m = cam_proj_m * cam_view_m;
+
+  for (size_t i = 0; i < game->low_poly_shield.num_objects; i++) {
+    SceneObject* obj      = &game->low_poly_shield.objects[i];
+    uint32_t     mesh_idx = obj->mesh_index;
+    glm::mat4x4  model_m  = get_body_transform(&obj->physics_body);
+    model_m               = glm::translate(model_m, {0, 1, 0});
+
+    for (uint32_t j = 0; j < obj->num_primitives; j++) {
+      DrawPrimitive* dp = &obj->primitives[j];
+
+      MeshPrimitiveRenderInfo primitive_render_info = {
+          .view_proj_m   = cam_view_proj_m,
+          .model_m       = model_m,
+          .mesh_idx      = mesh_idx,
+          .material_idx  = dp->material_idx,
+          .vertex_offset = dp->vertex_offset,
+          // .vertex_count = dp->vertex_count,
+          .index_offset = dp->index_offset,
+          .index_count  = dp->index_count,
+      };
+      render_mesh_primitive(renderer, &primitive_render_info);
+    }
+  }
+
+  glm::mat4 player_model_m = get_character_transform(&game->player.character);
+  player_model_m = glm::translate(player_model_m, {0, -(0.4375f + 0.35f), 0});
+
+  for (size_t i = 0; i < game->player.scene.num_objects; i++) {
+    SceneObject* obj      = &game->player.scene.objects[i];
+    uint32_t     mesh_idx = obj->mesh_index;
+    // glm::mat4x4  model_m  = get_body_transform(&obj->physics_body);
+
+    for (uint32_t j = 0; j < obj->num_primitives; j++) {
+      DrawPrimitive* dp = &obj->primitives[j];
+
+      MeshPrimitiveRenderInfo primitive_render_info = {
+          .view_proj_m   = cam_view_proj_m,
+          .model_m       = player_model_m,
+          .mesh_idx      = mesh_idx,
+          .material_idx  = dp->material_idx,
+          .vertex_offset = dp->vertex_offset,
+          // .vertex_count = dp->vertex_count,
+          .index_offset = dp->index_offset,
+          .index_count  = dp->index_count,
+      };
+      render_mesh_primitive(renderer, &primitive_render_info);
+    }
+  }
+
+  for (size_t i = 0; i < game->scene_00.num_objects; i++) {
+    SceneObject* obj      = &game->scene_00.objects[i];
+    uint32_t     mesh_idx = obj->mesh_index;
+    glm::mat4x4  model_m  = get_body_transform(&obj->physics_body);
+
+    for (uint32_t j = 0; j < obj->num_primitives; j++) {
+      DrawPrimitive* dp = &obj->primitives[j];
+
+      MeshPrimitiveRenderInfo primitive_render_info = {
+          .view_proj_m   = cam_view_proj_m,
+          .model_m       = model_m,
+          .mesh_idx      = mesh_idx,
+          .material_idx  = dp->material_idx,
+          .vertex_offset = dp->vertex_offset,
+          // .vertex_count = dp->vertex_count,
+          .index_offset = dp->index_offset,
+          .index_count  = dp->index_count,
+      };
+      render_mesh_primitive(renderer, &primitive_render_info);
+    }
+  }
+
+  if (input->is_show_debug) {
+    render_debug_data(renderer, cam_view_proj_m);
+  }
+}
+
+void game_update_pre_physics(MemoryArenas arenas, Game* game, float dt) {
+  Renderer*  renderer = game->renderer;
+  Camera*    camera   = &renderer->camera;
+  UserInput* input    = game->user_input;
+  Player*    player   = &game->player;
+
+  camera->orbit.target =
+      get_character_position(&game->player.character) + glm::vec3{0, 0.5f, 0};
+  camera->view_info = orbit_camera_to_view_info(camera);
+
+  glm::vec3 player_input_velocity = {0, 0, 0};
+  glm::vec3 player_input_move_dir = {0, 0, 0};
+  float     player_move_magnitude = 0;
+
+  const float move_input_magnitude = sqrtf(glm::dot(input->move, input->move));
+  if (move_input_magnitude > FLT_EPSILON) {
+    glm::vec3 view_forward_xz = camera->view_info.fwd;
+    view_forward_xz.y         = 0.0f;
+    if (glm::length(view_forward_xz) > FLT_EPSILON)
+      view_forward_xz = glm::normalize(view_forward_xz);
+
+    glm::vec3 view_right_xz = glm::cross(view_forward_xz, glm::vec3(0, 1, 0));
+
+    glm::vec3 move_forward = view_forward_xz * input->move.y;
+    glm::vec3 move_right   = view_right_xz * input->move.x;
+    player_input_move_dir  = move_forward + move_right;
+
+    // glm::vec3 view_forward = camera->view_info.fwd;
+    // glm::vec3 view_right =
+    //     glm::cross(camera->view_info.fwd, camera->view_info.up);
+    // glm::vec3 move_forward = view_forward * input->move.y;
+    // glm::vec3 move_right   = view_right * input->move.x;
+    // player_input_move_dir  = move_forward + move_right;
+
+    player_move_magnitude =
+        sqrtf(glm::dot(player_input_move_dir, player_input_move_dir));
+    if (player_move_magnitude > FLT_EPSILON) {
+      player_input_move_dir.y = 0;
+      player_input_move_dir   = glm::normalize(player_input_move_dir);
+
+      const float player_move_speed = 0.5f; // World units per second
+      player_input_velocity =
+          player_input_move_dir * (move_input_magnitude * player_move_speed);
+    }
+  }
+
+  player_input_velocity.y = 0;
+
+  // Inside your update/physics loop
+  const float gravity_strength =
+      -0.5f; // Adjust magnitude to match your world scale
+  glm::vec3 player_ground_normal = {
+      player->character.GetGroundNormal().GetX(),
+      player->character.GetGroundNormal().GetY(),
+      player->character.GetGroundNormal().GetZ(),
+  };
+
+  glm::vec3 player_world_up = {
+      player->character.GetUp().GetX(),
+      player->character.GetUp().GetY(),
+      player->character.GetUp().GetZ(),
+  };
+
+  JPH::Vec3 jph_ground_pos    = player->character.GetGroundPosition();
+  glm::vec3 player_ground_pos = {jph_ground_pos.GetX(), jph_ground_pos.GetY(),
+                                 jph_ground_pos.GetZ()};
+
+  JPH::Vec3 jph_char_pos    = player->character.GetPosition();
+  glm::vec3 player_char_pos = {jph_char_pos.GetX(), jph_char_pos.GetY(),
+                               jph_char_pos.GetZ()};
+
+  // The ground must be strictly below the character's base (accounting for capsule radius/half-height)
+  float foot_threshold =
+      0.6f; // Adjust based on your capsule dimensions (capsule_half_height + radius)
+  bool is_below_feet =
+      (player_char_pos.y - player_ground_pos.y) >= foot_threshold;
+
+  bool is_grounded = player->character.GetGroundState() ==
+                         JPH::CharacterVirtual::EGroundState::OnGround &&
+                     glm::dot(player_ground_normal, player_world_up) > 0.7f &&
+                     is_below_feet;
+
+  if (is_grounded) {
+    // Reset downward velocity when grounded
+    if (player->external_velocity.y < 0.0f) {
+      player->external_velocity.y = 0.0f;
+    }
+
+    if (input->is_jump_down) {
+      player->external_velocity.y = 2.0f; // Upward jump impulse velocity
+    }
+  } else {
+    // Accumulate gravity over time when the character is airborne
+    player->external_velocity.y += gravity_strength * dt;
+  }
+
+  glm::vec3 total_velocity = player_input_velocity + player->external_velocity;
+
+  glm::vec3 player_input_velocity_xz = player_input_velocity;
+  player_input_velocity_xz.y         = 0.0f;
+
+  if (glm::length(player_input_velocity_xz) > FLT_EPSILON) {
+    glm::vec3 direction = glm::normalize(player_input_velocity_xz);
+    glm::vec3 up(0.0f, 1.0f, 0.0f);
+    glm::quat target_rotation = glm::quatLookAt(direction, up);
+
+    glm::vec3 velocity = get_character_velocity(&player->character);
+    float     t        = glm::length(velocity) > FLT_EPSILON
+                             ? glm::clamp(dt * 1.0f, 0.0f, 1.0f)
+                             : glm::clamp(dt * 20.0f, 0.0f, 1.0f);
+
+    player->rotation =
+        glm::normalize(glm::slerp(player->rotation, target_rotation, t));
+  }
+
+  set_character_rotation(&player->character, player->rotation);
+
+  // Pass gravity directly into Jolt's CharacterVirtual::Update instead of sZero()
+  move_character(&player->character, total_velocity,
+                 glm::vec3(0.0f, gravity_strength, 0.0f), dt);
+}

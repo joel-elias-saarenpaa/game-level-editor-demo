@@ -1,0 +1,248 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_MAKE_PROGRAM": "ninja",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "YES",
+        "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "ccache",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/vcpkg_installed",
+        "VCPKG_MANIFEST_INSTALL": false,
+        "CMAKE_COLOR_DIAGNOSTICS": "ON"
+      }
+    },
+    {
+      "name": "base-clang",
+      "hidden": true,
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_EXE_LINKER_FLAGS": "-fuse-ld=lld",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fuse-ld=lld"
+      }
+    },
+    {
+      "name": "base-msvc",
+      "hidden": true,
+      "inherits": "base",
+      "generator": "Visual Studio 18 2026",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER_LAUNCHER": "",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "",
+        "CMAKE_MAKE_PROGRAM": ""
+      }
+    },
+    {
+      "name": "debug",
+      "hidden": true,
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_FLAGS_DEBUG": "-O0 -g3 -Wall -Wextra -fno-omit-frame-pointer -DDEBUG",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O0 -g3 -Wall -Wextra -fno-omit-frame-pointer -DDEBUG",
+        "CMAKE_EXE_LINKER_FLAGS_DEBUG": "-fuse-ld=lld",
+        "CMAKE_SHARED_LINKER_FLAGS_DEBUG": "-fuse-ld=lld"
+      }
+    },
+    {
+      "name": "debug-pdb",
+      "hidden": true,
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_FLAGS_DEBUG": "-O0 -gcodeview -Wall -Wextra -fno-omit-frame-pointer -DDEBUG",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O0 -gcodeview -Wall -Wextra -fno-omit-frame-pointer -DDEBUG",
+        "CMAKE_EXE_LINKER_FLAGS_DEBUG": "-fuse-ld=lld -Wl,/DEBUG",
+        "CMAKE_SHARED_LINKER_FLAGS_DEBUG": "-fuse-ld=lld -Wl,/DEBUG"
+      }
+    },
+    {
+      "name": "release",
+      "hidden": true,
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_FLAGS_RELEASE": "-O3 -march=x86-64-v3 -ffast-math -flto=thin -funroll-loops -ffunction-sections -fdata-sections -DNDEBUG",
+        "CMAKE_CXX_FLAGS_RELEASE": "-O3 -march=x86-64-v3 -ffast-math -flto=thin -funroll-loops -ffunction-sections -fdata-sections -DNDEBUG",
+        "CMAKE_EXE_LINKER_FLAGS_RELEASE": "-fuse-ld=lld -flto=thin -Wl,--gc-sections",
+        "CMAKE_SHARED_LINKER_FLAGS_RELEASE": "-fuse-ld=lld -flto=thin -Wl,--gc-sections"
+      }
+    },
+    {
+      "name": "msvc-debug",
+      "hidden": true,
+      "inherits": "base-msvc",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Debug",
+        "CMAKE_C_FLAGS_DEBUG": "/Od /DEBUG /DDEBUG",
+        "CMAKE_CXX_FLAGS_DEBUG": "/Od /DEBUG /DDEBUG",
+        "CMAKE_EXE_LINKER_FLAGS_DEBUG": "/DEBUG",
+        "CMAKE_SHARED_LINKER_FLAGS_DEBUG": "/DEBUG"
+      }
+    },
+    {
+      "name": "msvc-release",
+      "hidden": true,
+      "inherits": "base-msvc",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Release",
+        "CMAKE_C_FLAGS_RELEASE": "/O2 /DNDEBUG",
+        "CMAKE_CXX_FLAGS_RELEASE": "/O2 /DNDEBUG",
+        "CMAKE_EXE_LINKER_FLAGS_RELEASE": "",
+        "CMAKE_SHARED_LINKER_FLAGS_RELEASE": ""
+      }
+    },
+    {
+      "name": "platform-windows",
+      "hidden": true,
+      "inherits": "base-clang",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "installDir": "${sourceDir}/install/${presetName}",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "PLATFORM": "WINDOWS",
+        "CMAKE_C_FLAGS": "-D_CRT_SECURE_NO_WARNINGS",
+        "CMAKE_CXX_FLAGS": "-D_CRT_SECURE_NO_WARNINGS"
+      }
+    },
+    {
+      "name": "platform-windows-msvc",
+      "hidden": true,
+      "inherits": "base-msvc",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "installDir": "${sourceDir}/install/${presetName}",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "PLATFORM": "WINDOWS",
+        "CMAKE_C_FLAGS": "/D_CRT_SECURE_NO_WARNINGS",
+        "CMAKE_CXX_FLAGS": "/D_CRT_SECURE_NO_WARNINGS"
+      }
+    },
+    {
+      "name": "platform-linux",
+      "hidden": true,
+      "inherits": "base-clang",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "installDir": "${sourceDir}/install/${presetName}",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "PLATFORM": "LINUX"
+      }
+    },
+    {
+      "name": "windows-debug",
+      "displayName": "Windows -> Debug (Clang)",
+      "inherits": [
+        "platform-windows",
+        "debug"
+      ]
+    },
+    {
+      "name": "windows-debug-pdb",
+      "displayName": "Windows -> Debug (Clang + PDB for VS)",
+      "inherits": [
+        "platform-windows",
+        "debug-pdb"
+      ]
+    },
+    {
+      "name": "windows-release",
+      "displayName": "Windows -> Release (Clang)",
+      "inherits": [
+        "platform-windows",
+        "release"
+      ]
+    },
+    {
+      "name": "windows-vs2026-debug",
+      "displayName": "Windows -> Debug (Visual Studio 2026)",
+      "inherits": [
+        "platform-windows-msvc",
+        "msvc-debug"
+      ]
+    },
+    {
+      "name": "windows-vs2026-release",
+      "displayName": "Windows -> Release (Visual Studio 2026)",
+      "inherits": [
+        "platform-windows-msvc",
+        "msvc-release"
+      ]
+    },
+    {
+      "name": "linux-debug",
+      "displayName": "Linux -> Debug",
+      "inherits": [
+        "platform-linux",
+        "debug"
+      ]
+    },
+    {
+      "name": "linux-release",
+      "displayName": "Linux -> Release",
+      "inherits": [
+        "platform-linux",
+        "release"
+      ]
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "build-windows-debug",
+      "configurePreset": "windows-debug",
+      "displayName": "Windows -> Debug (Clang)"
+    },
+    {
+      "name": "build-windows-debug-pdb",
+      "configurePreset": "windows-debug-pdb",
+      "displayName": "Windows -> Debug (Clang + PDB for VS)"
+    },
+    {
+      "name": "build-windows-release",
+      "configurePreset": "windows-release",
+      "displayName": "Windows -> Release (Clang)"
+    },
+    {
+      "name": "build-windows-vs2026-debug",
+      "configurePreset": "windows-vs2026-debug",
+      "displayName": "Windows -> Debug (VS2026)",
+      "configuration": "Debug"
+    },
+    {
+      "name": "build-windows-vs2026-release",
+      "configurePreset": "windows-vs2026-release",
+      "displayName": "Windows -> Release (VS2026)",
+      "configuration": "Release"
+    },
+    {
+      "name": "build-linux-debug",
+      "configurePreset": "linux-debug",
+      "displayName": "Linux -> Debug"
+    },
+    {
+      "name": "build-linux-release",
+      "configurePreset": "linux-release",
+      "displayName": "Linux -> Release"
+    }
+  ]
+}

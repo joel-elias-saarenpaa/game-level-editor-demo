@@ -1,0 +1,484 @@
+#include "core/core.hpp"
+#include "editor/editor.hpp"
+#include "game/game.hpp"
+#include "physics/physics.hpp"
+#include "renderer/renderer.hpp"
+#include "renderer/sdl_vulkan.hpp"
+
+#include <algorithm>
+
+#include <SDL3/SDL.h>
+
+#if DEBUG
+#include "renderer/imgui_vulkan.hpp"
+#include <imgui_impl_sdl3.h>
+
+#define CR_HOST // required in the host only and before including cr.h
+#include <cr.h>
+
+#endif
+
+static void init_mem_arenas(MemoryArenas* arenas) {
+  *arenas = (MemoryArenas){
+      .global = mem_arena_create(GB(4)),
+      .frame  = mem_arena_create(GB(2)),
+      .temp   = mem_arena_create(MB(32)),
+  };
+}
+
+static void shut_mem_arenas(MemoryArenas* arenas) {
+  mem_arena_destroy(arenas->global);
+  mem_arena_destroy(arenas->frame);
+  mem_arena_destroy(arenas->temp);
+}
+
+float normalize_sdl_gamepad_axis(Sint16 axis, Sint16 deadzone) {
+  if (axis > deadzone) {
+    return (float)(axis - deadzone) / (32767.0f - (float)deadzone);
+  } else if (axis < -deadzone) {
+    return (float)(axis + deadzone) / (32767.0f - (float)deadzone);
+  }
+  return 0.0f;
+}
+
+static void resolve_sdl_event_user_game_input(SDL_Event*     e,
+                                              UserGameInput* user_input) {
+  constexpr Sint16 joystick_left_deadzone  = 8000;
+  constexpr Sint16 joystick_right_deadzone = 8000;
+
+  switch (e->type) {
+  case SDL_EVENT_MOUSE_MOTION: {
+    glm::vec2 motion = {static_cast<float>(e->motion.xrel),
+                        -static_cast<float>(e->motion.yrel)};
+    if (glm::dot(motion, motion) > 0.01f) { // Length squared check
+      user_input->look = motion;
+    }
+
+    break;
+  }
+  case SDL_EVENT_MOUSE_WHEEL: {
+    // e->wheel.y > 0 is scroll up, e->wheel.y < 0 is scroll down
+    user_input->zoom = -e->wheel.y;
+    break;
+  }
+
+  case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
+    if (e->gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH)
+      user_input->is_jump_down = true;
+    break;
+  }
+
+  case SDL_EVENT_GAMEPAD_BUTTON_UP: {
+    if (e->gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH)
+      user_input->is_jump_down = false;
+    break;
+  }
+
+  case SDL_EVENT_KEY_DOWN: {
+    if (e->key.key == SDLK_1)
+      user_input->is_show_debug = !user_input->is_show_debug;
+    break;
+  }
+  }
+}
+
+#if DEBUG
+static void resolve_sdl_event_user_editor_input(SDL_Event*       e,
+                                                UserEditorInput* user_input) {
+  switch (e->type) {
+  case SDL_EVENT_MOUSE_MOTION: {
+    user_input->mouse_dx = e->motion.xrel;
+    user_input->mouse_dy = e->motion.yrel;
+    break;
+  }
+  case SDL_EVENT_KEY_DOWN: {
+    switch (e->key.key) {
+    case SDLK_TAB:
+      user_input->is_toggle_editor_down = true;
+      break;
+    }
+    break;
+  }
+  }
+}
+#endif
+
+static void update_keyboard_state(UserGameInput* input) {
+  const bool* keys = SDL_GetKeyboardState(NULL);
+
+  // Movement
+  glm::vec2 move_input = {0.0f, 0.0f};
+
+  if (keys[SDL_SCANCODE_W])
+    move_input.y += 1.0f;
+  if (keys[SDL_SCANCODE_S])
+    move_input.y -= 1.0f;
+  if (keys[SDL_SCANCODE_A])
+    move_input.x -= 1.0f;
+  if (keys[SDL_SCANCODE_D])
+    move_input.x += 1.0f;
+
+  // Normalize if magnitude > 1
+  float magnitude_sq = glm::dot(move_input, move_input);
+  if (magnitude_sq > 1.0f) {
+    move_input *= 1.0f / std::sqrt(magnitude_sq);
+  }
+
+  // Accumulate with gamepad input (already normalized)
+  input->move += move_input;
+  if (glm::dot(input->move, input->move) > 1.0f) {
+    input->move = glm::normalize(input->move);
+  }
+
+  // Actions
+  if (keys[SDL_SCANCODE_SPACE]) {
+    input->is_jump_down = true;
+    input->camera_up    = true;
+  }
+
+  if (keys[SDL_SCANCODE_C]) {
+    input->camera_down = true;
+  }
+
+  if (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]) {
+    input->camera_fast = true;
+  }
+}
+
+static void toggle_fullscreen(SDL_Window* window) {
+  SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+  SDL_SetWindowFullscreen(window, !(flags & SDL_WINDOW_FULLSCREEN));
+}
+
+struct PhysicsTiming {
+  float    fixed_dt;            // Fixed physics timestep
+  float    accumulator;         // Time accumulator
+  float    max_frame_time;      // Maximum frame time (prevents spiral of death)
+  int      max_steps;           // Maximum physics steps per frame
+  float    interpolation_alpha; // For render interpolation (0-1)
+  uint64_t step_count;          // Total physics steps executed
+};
+
+static PhysicsTiming physics_timing = {
+    .fixed_dt            = 1.0f / 60.0f,
+    .accumulator         = 0.0f,
+    .max_frame_time      = 0.25f,
+    .max_steps           = 5,
+    .interpolation_alpha = 0.0f,
+    .step_count          = 0,
+};
+
+static void update_physics(float dt) {
+  // Clamp dt to prevent physics explosion
+  dt = std::min(dt, physics_timing.max_frame_time);
+
+  // Accumulate time
+  physics_timing.accumulator += dt;
+
+  // Execute fixed timestep physics
+  int steps_executed = 0;
+
+  while (physics_timing.accumulator >= physics_timing.fixed_dt &&
+         steps_executed < physics_timing.max_steps) {
+    physics_step(physics_timing.fixed_dt, 1);
+    physics_timing.accumulator -= physics_timing.fixed_dt;
+    steps_executed++;
+    physics_timing.step_count++;
+  }
+
+  // If we hit max steps, clamp accumulator to prevent spiral of death
+  if (steps_executed >= physics_timing.max_steps) {
+    physics_timing.accumulator =
+        std::min(physics_timing.accumulator, physics_timing.fixed_dt);
+  }
+
+  // Calculate interpolation alpha for rendering
+  physics_timing.interpolation_alpha =
+      physics_timing.accumulator / physics_timing.fixed_dt;
+}
+
+int main(void) {
+  MemoryArenas arenas = {};
+  init_mem_arenas(&arenas);
+
+  SDL_InitFlags sdl_init_flags = 0;
+  sdl_init_flags |= SDL_INIT_VIDEO;
+  sdl_init_flags |= SDL_INIT_AUDIO;
+  sdl_init_flags |= SDL_INIT_EVENTS;
+  sdl_init_flags |= SDL_INIT_GAMEPAD;
+
+  if (!SDL_Init(sdl_init_flags))
+    ERROR(SDL_GetError());
+
+  SDL_WindowFlags w_flags = 0;
+  w_flags |= SDL_WINDOW_HIDDEN;
+  w_flags |= SDL_WINDOW_VULKAN;
+  w_flags |= SDL_WINDOW_RESIZABLE;
+  w_flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+
+  const char* w_title  = "Title";
+  int         w_width  = 1600;
+  int         w_height = 900;
+
+  float main_window_scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+  ASSERT(main_window_scale > 0, "");
+  SDL_Window* sdl_window =
+      SDL_CreateWindow(w_title, w_width * main_window_scale,
+                       w_height * main_window_scale, w_flags);
+  if (!sdl_window)
+    ERROR(SDL_GetError());
+
+  // if (!SDL_HideCursor())
+  //   ERROR(SDL_GetError());
+
+  SDL_WarpMouseInWindow(sdl_window, w_width / 2.0f, w_height / 2.0f);
+  // SDL_SetWindowRelativeMouseMode(sdl_window, true);
+
+  SDL_Gamepad*   sdl_gamepad    = NULL;
+  SDL_JoystickID sdl_gamepad_id = 0;
+
+  Renderer* renderer = mem_arena_alloc_type(arenas.global, Renderer);
+
+  const RendererInitInfo renderer_init_info = {
+      .limits =
+          {
+              .frame_bump_size = GB(2),
+              .max_images      = 128,
+              .max_samplers    = 32,
+          },
+      .environment = get_sdl_vk_env(sdl_window),
+      .vsync       = VK_VSYNC_OFF,
+  };
+  init_renderer(arenas, renderer, &renderer_init_info);
+
+  init_physics(arenas);
+
+#if DEBUG
+  Editor* editor = mem_arena_alloc_type(arenas.global, Editor);
+
+  EditorContext editor_ctx = {
+      .arenas   = arenas,
+      .editor   = editor,
+      .renderer = renderer,
+      .dt       = 0.0f,
+  };
+
+  UserEditorInput* user_editor_input = &editor->input;
+
+  cr_plugin cr_editor_ctx     = {};
+  cr_editor_ctx.userdata      = &editor_ctx;
+  const char* editor_dll_path = "../editor/editor.dll";
+  cr_plugin_open(cr_editor_ctx, editor_dll_path);
+  // editor_init(&editor_ctx);
+#endif
+
+  Game* game       = mem_arena_alloc_type(arenas.global, Game);
+  game->sdl_window = sdl_window;
+  game->renderer   = renderer;
+  game_init(arenas, game);
+  UserGameInput* user_game_input = &game->input;
+
+  // Main loop variables
+  bool     is_quit      = false;
+  float    dt           = 0.0f;
+  double   t0           = time_now();
+  float    elapsed_time = 0.0f;
+  uint64_t frame_idx    = 0;
+
+  // Frame time tracking for performance monitoring
+  double      frame_time_start;
+  double      frame_time_end;
+  float       fps_smooth    = 0.0f;
+  const float fps_smoothing = 0.95f;
+
+  // Main loop
+  while (!is_quit) {
+    frame_time_start = time_now();
+
+    // Show window after first few frames
+    if (frame_idx == 2)
+      SDL_ShowWindow(sdl_window);
+
+    // Calculate delta time
+    double t1 = time_now();
+    dt        = static_cast<float>(t1 - t0);
+    t0        = t1;
+
+    // Clamp dt
+    if (dt > physics_timing.max_frame_time)
+      dt = physics_timing.max_frame_time;
+
+    // Reset input state
+    user_game_input->is_mouse_input = false;
+    user_game_input->zoom           = 0.0f;
+    user_game_input->move           = {0.0f, 0.0f};
+    user_game_input->look           = {0.0f, 0.0f};
+    user_game_input->is_jump_down   = false;
+    user_game_input->camera_up      = false;
+    user_game_input->camera_down    = false;
+    user_game_input->camera_fast    = false;
+
+#if DEBUG
+    user_editor_input->is_toggle_editor_down = false;
+    user_editor_input->mouse_dx              = 0.0f;
+    user_editor_input->mouse_dy              = 0.0f;
+#endif
+
+    // Begin Frame
+    renderer_begin_frame(renderer);
+
+    // Process events
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+      switch (e.type) {
+      case SDL_EVENT_QUIT:
+        is_quit = true;
+        break;
+
+      case SDL_EVENT_MOUSE_MOTION:
+        user_game_input->is_mouse_input = true;
+        break;
+
+      case SDL_EVENT_KEY_DOWN:
+        switch (e.key.key) {
+        case SDLK_ESCAPE:
+          break;
+        case SDLK_F1:
+          toggle_fullscreen(sdl_window);
+          break;
+        case SDLK_F2:
+          // Reserved for future use
+          break;
+        case SDLK_F3:
+          // Reserved for future use
+          break;
+        case SDLK_F4:
+          // Reserved for future use
+          break;
+        }
+
+        break;
+      }
+
+      if (e.type == SDL_EVENT_GAMEPAD_ADDED) {
+        SDL_Gamepad* new_pad = SDL_OpenGamepad(e.gdevice.which);
+
+        if (new_pad && sdl_gamepad_id != e.gdevice.which) {
+          sdl_gamepad    = new_pad;
+          sdl_gamepad_id = e.gdevice.which;
+
+          LOG_INF("gamepad connected!");
+        }
+
+      } else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) {
+        // Find the gamepad that was removed (by instance ID or pointer)
+        SDL_Gamepad* pad = SDL_GetGamepadFromID(e.gdevice.which);
+        if (pad) {
+          SDL_CloseGamepad(pad);
+          LOG_INF("gamepad disconnected.");
+        }
+      }
+
+      resolve_sdl_event_user_game_input(&e, user_game_input);
+
+#if DEBUG
+      resolve_sdl_event_user_editor_input(&e, user_editor_input);
+      ImGui_ImplSDL3_ProcessEvent(&e);
+#endif
+    }
+
+    if (sdl_gamepad) {
+      Sint16 deadzone = 8000;
+      user_game_input->move += glm::vec2{
+          normalize_sdl_gamepad_axis(
+              SDL_GetGamepadAxis(sdl_gamepad, SDL_GAMEPAD_AXIS_LEFTX),
+              deadzone),
+          -normalize_sdl_gamepad_axis(
+              SDL_GetGamepadAxis(sdl_gamepad, SDL_GAMEPAD_AXIS_LEFTY),
+              deadzone),
+      };
+      user_game_input->look += glm::vec2{
+          normalize_sdl_gamepad_axis(
+              SDL_GetGamepadAxis(sdl_gamepad, SDL_GAMEPAD_AXIS_RIGHTX),
+              deadzone),
+          -normalize_sdl_gamepad_axis(
+              SDL_GetGamepadAxis(sdl_gamepad, SDL_GAMEPAD_AXIS_RIGHTY),
+              deadzone),
+      };
+    }
+
+    // Update keyboard state
+    update_keyboard_state(user_game_input);
+
+    // Update physics
+    game_physics_step(arenas, game, physics_timing.fixed_dt);
+    update_physics(dt);
+
+#if DEBUG
+    editor_ctx.dt = dt;
+    cr_plugin_update(cr_editor_ctx);
+    // editor_update(&editor_ctx);
+
+    if (editor->is_request_app_quit) {
+      is_quit = true;
+    }
+    if (editor->is_request_relative_mouse !=
+        editor->is_relative_mouse_applied) {
+      if (editor->is_request_relative_mouse) {
+        SDL_GetGlobalMouseState(&editor->last_mouse_state.x,
+                                &editor->last_mouse_state.y);
+        SDL_SetWindowRelativeMouseMode(sdl_window, true);
+        SDL_HideCursor();
+      } else {
+        SDL_SetWindowRelativeMouseMode(sdl_window, false);
+        SDL_WarpMouseGlobal(editor->last_mouse_state.x,
+                            editor->last_mouse_state.y);
+        SDL_ShowCursor();
+      }
+      editor->is_relative_mouse_applied = editor->is_request_relative_mouse;
+    }
+#endif
+
+    // Update game
+    game->elapsed_time = elapsed_time;
+    game_update(arenas, game, dt);
+
+    // Render
+    render_physics_debug(renderer);
+    render(arenas, renderer);
+
+    // Clear frame arena
+    mem_arena_clear(arenas.frame);
+
+    // Update timing
+    elapsed_time += dt;
+    frame_idx++;
+
+    // Calculate FPS (optional)
+    frame_time_end = time_now();
+    float frame_dt = static_cast<float>(frame_time_end - frame_time_start);
+    if (frame_dt > 0.0f) {
+      float current_fps = 1.0f / frame_dt;
+      fps_smooth        = (fps_smooth == 0.0f)
+                              ? current_fps
+                              : fps_smooth * fps_smoothing +
+                                    current_fps * (1.0f - fps_smoothing);
+    }
+  }
+  game_shut(arenas, game);
+
+#if DEBUG
+  cr_plugin_close(cr_editor_ctx);
+  // editor_shut(&editor_ctx);
+#endif
+
+  shut_physics();
+
+  renderer_shut(renderer);
+
+  SDL_DestroyWindow(sdl_window);
+  SDL_Quit();
+
+  shut_mem_arenas(&arenas);
+  return 0;
+}

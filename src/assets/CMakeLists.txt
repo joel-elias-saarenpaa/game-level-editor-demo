@@ -1,0 +1,4 @@
+add_subdirectory(asset_compiler)
+add_subdirectory(asset_registry)
+add_subdirectory(asset_registry_generator)
+add_subdirectory(asset_watcher)

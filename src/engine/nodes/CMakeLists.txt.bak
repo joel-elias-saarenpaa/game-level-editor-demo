@@ -1,0 +1,15 @@
+set(HEADERS
+  include/nodes/components.hpp
+  include/nodes/node_types.hpp
+  include/nodes/nodes.hpp
+)
+set(SOURCES
+  src/nodes.cpp
+)
+add_library(nodes STATIC ${SOURCES} ${HEADERS})
+target_include_directories(nodes PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+target_link_libraries(nodes PUBLIC
+  core
+  glm::glm
+  )

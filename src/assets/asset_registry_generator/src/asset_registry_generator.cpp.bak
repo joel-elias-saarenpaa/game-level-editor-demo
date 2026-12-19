@@ -1,0 +1,210 @@
+#include "asset_registry_generator/asset_registry_generator.hpp"
+
+#include <cctype>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <vector>
+
+namespace asset_registry {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+struct asset_entry_data {
+  std::string key;
+  std::string path;
+};
+
+// "generated/shaders/mesh_vert.spv" -> "ASSET_SHADERS_MESH_VERT_SPV"
+std::string make_enum_identifier(const std::string& key) {
+  std::string result = "ASSET_";
+  for (char c : key) {
+    if (std::isalnum(static_cast<unsigned char>(c))) {
+      result += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    } else if (!result.empty() && result.back() != '_') {
+      result += '_';
+    }
+  }
+  if (!result.empty() && result.back() == '_') {
+    result.pop_back();
+  }
+
+  // Strip "GENERATED_" wherever it appears.
+  std::size_t pos = result.find("GENERATED_");
+  while (pos != std::string::npos) {
+    result.erase(pos, 10);
+    pos = result.find("GENERATED_");
+  }
+  return result;
+}
+
+std::string to_upper(std::string str) {
+  for (char& c : str) {
+    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  }
+  return str;
+}
+
+} // namespace
+
+std::string asset_type_str() {
+}
+
+generation_result generate(const generator_options& options) {
+  generation_result result;
+
+  auto log = [&](const std::string& msg) {
+    if (!options.verbose)
+      return;
+    if (options.log_callback) {
+      options.log_callback(msg);
+    } else {
+      std::cout << msg << '\n';
+    }
+  };
+
+  // --- Validate input --------------------------------------------------
+  std::error_code ec;
+  if (!fs::exists(options.input_dir, ec) || ec ||
+      !fs::is_directory(options.input_dir, ec) || ec) {
+    result.error_message =
+        "Input directory does not exist or is not a directory: " +
+        options.input_dir.string();
+    return result;
+  }
+
+  // --- Ensure output directories exist ---------------------------------
+  fs::create_directories(options.header_out_dir, ec);
+  if (ec) {
+    result.error_message =
+        "Failed to create header output directory: " + ec.message();
+    return result;
+  }
+  fs::create_directories(options.source_out_dir, ec);
+  if (ec) {
+    result.error_message =
+        "Failed to create source output directory: " + ec.message();
+    return result;
+  }
+
+  // --- Collect assets by type ------------------------------------------
+  std::map<std::string, std::vector<asset_entry_data>> assets_by_type;
+
+  for (const auto& entry :
+       fs::recursive_directory_iterator(options.input_dir, ec)) {
+    if (ec)
+      break;
+    if (!entry.is_regular_file())
+      continue;
+
+    const std::string ext = entry.path().extension().string();
+    if (options.valid_extensions.find(ext) == options.valid_extensions.end()) {
+      continue;
+    }
+
+    const std::string asset_type = ext.substr(1); // drop leading '.'
+    const std::string key =
+        fs::relative(entry.path(), options.input_dir).generic_string();
+    const std::string path_val = fs::absolute(entry.path()).generic_string();
+
+    assets_by_type[asset_type].push_back({key, path_val});
+    result.total_assets++;
+
+    log("[VERBOSE] Registered [" + asset_type + "] asset: \"" + key +
+        "\" -> \"" + path_val + "\"");
+  }
+
+  if (ec) {
+    result.error_message =
+        "Error while iterating input directory: " + ec.message();
+    return result;
+  }
+
+  result.type_count = assets_by_type.size();
+
+  // --- Generate header -------------------------------------------------
+  const fs::path header_path = options.header_out_dir / options.header_filename;
+
+  std::ofstream hpp_file(header_path);
+  if (!hpp_file.is_open()) {
+    result.error_message = "Failed to create " + header_path.string();
+    return result;
+  }
+
+  hpp_file << "#pragma once\n\n"
+           << "#include <cstddef>\n\n"
+           << "struct asset_entry {\n"
+           << "    const char* key;\n"
+           << "    const char* path;\n"
+           << "};\n\n";
+
+  for (const auto& [type_name, asset_list] : assets_by_type) {
+    const std::string upper_type = to_upper(type_name);
+
+    hpp_file << "enum asset_" << type_name << "_id {\n";
+    for (const auto& asset : asset_list) {
+      hpp_file << "    " << make_enum_identifier(asset.key) << ",\n";
+    }
+    hpp_file << "    ASSET_" << upper_type << "_NUM\n";
+    hpp_file << "};\n\n";
+
+    hpp_file << "extern const asset_entry asset_" << type_name
+             << "_registry[];\n";
+    hpp_file << "extern const std::size_t asset_" << type_name
+             << "_registry_count;\n\n";
+  }
+  hpp_file.close();
+  result.header_path = header_path;
+
+  // --- Generate source -------------------------------------------------
+  const fs::path source_path = options.source_out_dir / options.source_filename;
+
+  std::ofstream cpp_file(source_path);
+  if (!cpp_file.is_open()) {
+    result.error_message = "Failed to create " + source_path.string();
+    return result;
+  }
+
+  std::string include_path = options.include_path;
+  if (include_path.empty()) {
+    include_path =
+        header_path.stem().string() + '/' + header_path.filename().string();
+  }
+  cpp_file << "#include \"" << include_path << "\"\n\n";
+
+  for (const auto& [type_name, asset_list] : assets_by_type) {
+    if (asset_list.empty()) {
+      // Defensive: an empty vector is never stored in the map,
+      // but keep parity with the original fallback.
+      cpp_file << "const asset_entry asset_" << type_name
+               << "_registry[1] = {};\n"
+               << "const std::size_t asset_" << type_name
+               << "_registry_count = 0;\n\n";
+      continue;
+    }
+
+    cpp_file << "const asset_entry asset_" << type_name << "_registry[] = {\n";
+    for (std::size_t i = 0; i < asset_list.size(); ++i) {
+      cpp_file << "    {\"" << asset_list[i].key << "\", \""
+               << asset_list[i].path << "\"}";
+      if (i + 1 < asset_list.size())
+        cpp_file << ",";
+      cpp_file << "\n";
+    }
+    cpp_file << "};\n\n"
+             << "const std::size_t asset_" << type_name
+             << "_registry_count = sizeof(asset_" << type_name
+             << "_registry) / sizeof(asset_" << type_name
+             << "_registry[0]);\n\n";
+  }
+
+  cpp_file.close();
+  result.source_path = source_path;
+
+  result.success = true;
+  return result;
+}
+
+} // namespace asset_registry

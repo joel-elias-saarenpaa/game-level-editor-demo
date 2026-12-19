@@ -1,0 +1,34 @@
+{
+  "name": "project",
+  "version-string": "0.1.0",
+  "dependencies": [
+    "vulkan",
+    "vulkan-memory-allocator",
+	{
+      "name": "sdl3",
+      "features": [
+        "vulkan"
+      ]
+    },
+    "glm",
+    "fastgltf",
+	"stb",
+	"efsw",
+	"simdjson",
+	{
+      "name": "joltphysics",
+      "features": [
+        "debugrenderer"
+      ]
+    },
+	{
+		"name": "imgui",
+		"features": [
+			"sdl3-binding",
+			"vulkan-binding"
+		]
+	},
+	"imguizmo",
+	"cr"
+  ]
+}
